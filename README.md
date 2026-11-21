@@ -87,41 +87,50 @@ When prompted:
 
 ---
 
-### Step 3 — Machine C (Kaggle / Colab `.ipynb` Notebook): Start Isolated SSHD & Background Reverse Tunnel
+### Step 3 — Machine C (Kaggle / Colab `.ipynb` Notebook): Split Copy-Paste Cells
 
-In a Kaggle notebook code cell:
+Because Kaggle `.ipynb` cells do not accept interactive `stdin` prompts cleanly, pass Machine A's **Key [2]** directly via `--authorized-key`, and split installation, tunnel startup, and cell blocking into separate cells.
 
+#### Cell 1 — Install once per Kaggle session
 ```python
+!rm -rf kaggle-workaround-ssh
 !git clone https://github.com/khangtruong-ui/kaggle-workaround-ssh.git
+!bash kaggle-workaround-ssh/machine_c.sh --install-only
+```
+
+#### Cell 2 — Authorize Key [2] & start background reverse tunnel (safe to re-run)
+```python
 !bash kaggle-workaround-ssh/machine_c.sh \
     --b-host <YOUR_GCP_VM_IP> \
     --remote-port 2222 \
-    --block
+    --authorized-key "<PASTE_MACHINE_A_KEY_2_HERE>"
 ```
 
-During execution, `machine_c.sh` will:
-1. Install `openssh-server` / `openssh-client` if missing.
-2. **Ask for Machine A's public key(s)**: paste **Key [2]** (`kaggle_target_c_ed25519.pub`) and press Enter on an empty line.
-   *(Tip: You can also pass `--authorized-key "ssh-ed25519 AAAA..."` directly in the command to skip this prompt.)*
-3. Start an isolated `sshd` listening **only** on `127.0.0.1:2222`.
-4. Generate Machine C's own ephemeral keypair and print a ready-to-paste command for Machine B:
-   ```bash
-   sudo bash machine_b.sh add-agent --port 2222 --name kaggle --key "ssh-ed25519 AAAA..."
-   ```
-5. Run that `add-agent` command on **Machine B**, then press **Enter** in the Kaggle cell!
-6. `machine_c.sh` launches a detached auto-reconnecting reverse SSH tunnel in the background (`~/.kaggle-workaround-ssh/tunnel.log`) and—because `--block` was passed—runs `blocker.sh` to keep the Kaggle session alive with ~0% CPU usage.
+This cell **returns immediately** (never blocks waiting for input) and prints a ready-to-paste `add-agent` command for Machine B, for example:
+```bash
+sudo bash machine_b.sh add-agent --port 2222 --name kaggle --key "ssh-ed25519 AAAA..."
+```
+Copy-paste that command onto **Machine B (GCE)**. Machine C's background tunnel supervisor retries every 5 seconds and connects automatically as soon as Machine B authorizes it!
 
-#### Unblocking / Running Other Notebook Cells First
-If you want the setup cell to return immediately so you can run other notebook cells before blocking:
+#### Adding another Machine A public key later (re-runnable without losing existing keys)
+Run either of these anytime in a notebook cell:
 ```python
-# Cell 1: Start sshd + background reverse tunnel and return immediately
-!bash kaggle-workaround-ssh/machine_c.sh --b-host <YOUR_GCP_VM_IP> --remote-port 2222
+# Option A: Append a new public key immediately without restarting sshd or the tunnel
+!bash kaggle-workaround-ssh/machine_c.sh --add-key "<PASTE_ANOTHER_PUBKEY_HERE>"
 
-# Cell 2..N: Other notebook cells...
+# Option B: Re-run Cell 2 with the new --authorized-key (preserves existing keys & Machine C's key)
+!bash kaggle-workaround-ssh/machine_c.sh \
+    --b-host <YOUR_GCP_VM_IP> \
+    --remote-port 2222 \
+    --authorized-key "<PASTE_ANOTHER_PUBKEY_HERE>"
+```
 
-# Final Cell: Keep Kaggle session alive until you stop it via SSH
+#### Cell 3 — Keep the Kaggle session alive (Final Cell)
+Run your other notebook cells if needed, then run `blocker.sh` in the final cell to hold the `.ipynb` open with ~0% CPU until you stop it from SSH:
+```python
 !bash kaggle-workaround-ssh/blocker.sh
 ```
+*(Or append `--block` to Cell 2 if you want Cell 2 to block immediately.)*
 
 ---
 
@@ -173,7 +182,7 @@ sudo bash machine_b.sh status
 |---|---|
 | `machine_a.sh` | `init`, `show-keys`, `connect --b-host <IP> [--c-port 2222] [--trust-new-c-host]`, `config --alias <name> --b-host <IP>`, `reset-hostkey` |
 | `machine_b.sh` | `setup`, `add-client`, `add-agent --port <P> --key "<PUB>"`, `remove-agent --port <P>`, `list-keys`, `status`, `uninstall [--purge-user]` |
-| `machine_c.sh` | `--b-host <IP> [--remote-port 2222] [--authorized-key "<PUB>"] [--no-wait] [--block]`, `--status`, `--stop` |
+| `machine_c.sh` | `--install-only`, `--b-host <IP> [--remote-port 2222] --authorized-key "<PUB>" [--block]`, `--add-key "<PUB>"`, `--status`, `--stop` |
 | `blocker.sh` | *(default: block cell)*, `--stop` / `--unblock`, `--status`, `--quiet` |
 
 ---

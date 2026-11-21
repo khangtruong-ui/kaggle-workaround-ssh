@@ -107,9 +107,14 @@ EOF
 sleep 0.3
 echo "[PASS] Hardened Machine B sshd running on 127.0.0.1:${B_PORT}"
 
-echo "=== 3. Test machine_c.sh isolated sshd + background reverse tunnel ==="
-# Pre-generate C's key via machine_c.sh? Let's run machine_c.sh with --no-wait,
-# then authorize C's generated pubkey on B and wait up to 10s for tunnel to connect!
+echo "=== 3. Test machine_c.sh --install-only, isolated sshd, & background reverse tunnel ==="
+HOME="$TMP_DIR/home_c" KAGGLE_SSH_STATE_DIR="$TMP_DIR/c_state" \
+    bash "${REPO_DIR}/machine_c.sh" --install-only >/dev/null
+
+# Also generate a second Machine A key to verify --add-key appends without restarting tunnel
+ssh-keygen -t ed25519 -N "" -f "$TMP_DIR/second_a_key" -q
+SECOND_A_PUB="$(cat "$TMP_DIR/second_a_key.pub")"
+
 HOME="$TMP_DIR/home_c" KAGGLE_SSH_STATE_DIR="$TMP_DIR/c_state" \
     bash "${REPO_DIR}/machine_c.sh" \
     --b-host 127.0.0.1 \
@@ -117,8 +122,10 @@ HOME="$TMP_DIR/home_c" KAGGLE_SSH_STATE_DIR="$TMP_DIR/c_state" \
     --b-user "$CUR_USER" \
     --remote-port "$TUNNEL_PORT" \
     --local-port "$C_LOCAL_PORT" \
-    --authorized-key "$KEY_A_TO_C" \
-    --no-wait >/dev/null
+    --authorized-key "$KEY_A_TO_C" >/dev/null
+
+HOME="$TMP_DIR/home_c" KAGGLE_SSH_STATE_DIR="$TMP_DIR/c_state" \
+    bash "${REPO_DIR}/machine_c.sh" --add-key "$SECOND_A_PUB" >/dev/null
 
 KEY_C_TO_B="$(cat "$TMP_DIR/c_state/c_to_b_ed25519.pub")"
 cat >> "$TMP_DIR/b_dir/authorized_keys" <<EOF
@@ -136,6 +143,12 @@ for _ in $(seq 1 25); do
     sleep 0.5
 done
 assert_eq "$connected" "true" "A -> B -> C end-to-end SSH command execution via ProxyCommand"
+
+out2="$(HOME="$TMP_DIR/home_a" timeout 5 ssh -i "$TMP_DIR/second_a_key" -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ProxyCommand="ssh -i $TMP_DIR/home_a/.ssh/kaggle_relay_b_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $B_PORT -W %h:%p $CUR_USER@127.0.0.1" \
+    -p "$TUNNEL_PORT" "$CUR_USER@127.0.0.1" "echo SECOND_KEY_OK")"
+assert_eq "$out2" "SECOND_KEY_OK" "Second Machine A key added via --add-key works without restarting tunnel"
 
 echo "=== 4. Test SCP file transfer over A -> B -> C ==="
 echo "hello-kaggle-ssh" > "$TMP_DIR/upload.txt"

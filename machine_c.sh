@@ -3,12 +3,13 @@ set -euo pipefail
 
 # ==============================================================================
 # Machine C (Kaggle / Colab / Remote GPU/TPU Instance)
-# 1. Installs openssh-server/client if needed
-# 2. Accepts Machine A public key(s) into isolated authorized_keys
+# 1. Installs openssh-server/client if needed (--install-only exits after this)
+# 2. Accepts Machine A public key(s) via CLI flags (no interactive stdin needed)
 # 3. Starts an isolated sshd listening ONLY on 127.0.0.1:<local_port>
 # 4. Generates an ephemeral Machine C ed25519 key for authenticating to Machine B
 # 5. Launches a background auto-reconnecting reverse SSH tunnel to Machine B
-# 6. Optionally runs blocker.sh to keep the .ipynb cell alive until stopped
+# 6. Supports --add-key to append new public keys anytime without restarting
+# 7. Optionally runs blocker.sh to keep the .ipynb cell alive until stopped
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,11 +29,12 @@ B_PORT="22"
 B_USER="sshrelay"
 REMOTE_PORT="2222"
 LOCAL_PORT="2222"
-NO_WAIT=false
+WAIT_FOR_ENTER=false
 RUN_BLOCKER=false
 REGEN_KEY=false
 AUTH_KEYS_FILE_ARG=""
 AUTH_KEYS_ARGS=()
+ADD_KEYS_ONLY_ARGS=()
 ACTION="start"
 
 print_help() {
@@ -40,27 +42,38 @@ print_help() {
 Usage: $0 [options]
 
 Options:
-  --b-host <ip>                  Machine B (GCP VM) public IP or hostname (required)
+  --install-only                 Install openssh-server/client & blocker link, then exit
+  --b-host <ip>                  Machine B (GCP VM) public IP or hostname (required to start)
   --b-port <port>                Machine B SSH port (default: 22)
   --b-user <user>                Machine B forwarding-only user (default: sshrelay)
   --remote-port <port>           Reverse tunnel port on Machine B 127.0.0.1 (default: 2222)
   --local-port <port>            Local isolated sshd port on Machine C (default: 2222)
-  --authorized-key <pubkey>      Authorize a Machine A public key (repeatable; skips prompt)
-  --authorized-keys-file <path>  File with Machine A public keys (skips prompt)
-  --no-wait                      Do not pause for Enter after printing Machine C's public key
+  --authorized-key <pubkey>      Authorize a Machine A public key (repeatable; safe to re-run)
+  --authorized-keys-file <path>  File with Machine A public keys
+  --add-key <pubkey>             Append a new Machine A public key immediately without restarting
+  --wait                         Pause for Enter after printing Machine C's key (TTY only)
+  --no-wait                      Do not pause for Enter (default; background loop retries)
   --regen-key                    Regenerate Machine C's ephemeral keypair
   --block, -b                    After starting background tunnel, run blocker.sh to hold cell
   --status                       Show status of isolated sshd & background reverse tunnel
   --stop                         Stop background reverse tunnel & isolated sshd
   -h, --help                     Show this help
 
-Example (in a Kaggle .ipynb cell):
-  !bash machine_c.sh --b-host 34.12.34.56 --remote-port 2222 --block
+Kaggle .ipynb Examples:
+  # Cell 1 (install once):
+  !bash kaggle-workaround-ssh/machine_c.sh --install-only
+
+  # Cell 2 (start/re-run anytime with Machine A's Key [2]):
+  !bash kaggle-workaround-ssh/machine_c.sh --b-host 34.12.34.56 --remote-port 2222 --authorized-key "ssh-ed25519 AAAA..."
+
+  # Add another Machine A public key later without restarting the tunnel:
+  !bash kaggle-workaround-ssh/machine_c.sh --add-key "ssh-ed25519 AAAA..."
 EOF
 }
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
+        --install-only) ACTION="install" ;;
         --b-host) B_HOST="$2"; shift ;;
         --b-port) B_PORT="$2"; shift ;;
         --b-user) B_USER="$2"; shift ;;
@@ -68,7 +81,9 @@ while [[ "$#" -gt 0 ]]; do
         --local-port) LOCAL_PORT="$2"; shift ;;
         --authorized-key) AUTH_KEYS_ARGS+=("$2"); shift ;;
         --authorized-keys-file) AUTH_KEYS_FILE_ARG="$2"; shift ;;
-        --no-wait) NO_WAIT=true ;;
+        --add-key|--add-authorized-key) ACTION="add-key"; ADD_KEYS_ONLY_ARGS+=("$2"); shift ;;
+        --wait) WAIT_FOR_ENTER=true ;;
+        --no-wait) WAIT_FOR_ENTER=false ;;
         --regen-key) REGEN_KEY=true ;;
         --block|-b) RUN_BLOCKER=true ;;
         --status) ACTION="status" ;;
@@ -107,34 +122,6 @@ stop_services() {
     rm -f "$SSHD_PID_FILE"
 }
 
-if [[ "$ACTION" == "stop" ]]; then
-    stop_services
-    exit 0
-fi
-
-if [[ "$ACTION" == "status" ]]; then
-    if pid="$(is_pid_alive "$SSHD_PID_FILE")"; then
-        echo "[+] Isolated sshd: RUNNING (PID: $pid, listening on 127.0.0.1:${LOCAL_PORT})"
-    else
-        echo "[-] Isolated sshd: STOPPED"
-    fi
-    if pid="$(is_pid_alive "$TUNNEL_PID_FILE")"; then
-        echo "[+] Reverse tunnel supervisor: RUNNING (PID: $pid)"
-    else
-        echo "[-] Reverse tunnel supervisor: STOPPED"
-    fi
-    if [[ -f "${C_KEY}.pub" ]]; then
-        echo "[i] Machine C public key: $(cat "${C_KEY}.pub")"
-    fi
-    exit 0
-fi
-
-if [[ -z "$B_HOST" ]]; then
-    echo "[!] --b-host <GCP_VM_IP> is required." >&2
-    print_help >&2
-    exit 1
-fi
-
 ensure_openssh() {
     if [[ -x /usr/sbin/sshd ]] && command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
         return 0
@@ -147,6 +134,12 @@ ensure_openssh() {
     else
         echo "[!] Cannot install openssh-server without root/sudo." >&2
         exit 1
+    fi
+}
+
+install_blocker_cmd() {
+    if [[ -f "${SCRIPT_DIR}/blocker.sh" ]] && [[ -w "/usr/local/bin" ]]; then
+        ln -sf "${SCRIPT_DIR}/blocker.sh" /usr/local/bin/kaggle-ssh-blocker 2>/dev/null || true
     fi
 }
 
@@ -167,22 +160,73 @@ add_authorized_key() {
         echo "[!] Rejected invalid public key line." >&2
         return 1
     fi
+    touch "$AUTH_KEYS"
+    chmod 600 "$AUTH_KEYS"
     if ! grep -Fxq "$clean" "$AUTH_KEYS" 2>/dev/null; then
         printf '%s\n' "$clean" >> "$AUTH_KEYS"
+        echo "[+] Added authorized public key (total: $(wc -l < "$AUTH_KEYS"))."
+    else
+        echo "[*] Public key already authorized (total: $(wc -l < "$AUTH_KEYS"))."
     fi
     return 0
 }
+
+if [[ "$ACTION" == "install" ]]; then
+    ensure_openssh
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
+    install_blocker_cmd
+    echo "[+] Machine C dependencies installed and ready."
+    exit 0
+fi
+
+if [[ "$ACTION" == "stop" ]]; then
+    stop_services
+    exit 0
+fi
+
+if [[ "$ACTION" == "status" ]]; then
+    if pid="$(is_pid_alive "$SSHD_PID_FILE")"; then
+        echo "[+] Isolated sshd: RUNNING (PID: $pid, listening on 127.0.0.1:${LOCAL_PORT})"
+    else
+        echo "[-] Isolated sshd: STOPPED"
+    fi
+    if pid="$(is_pid_alive "$TUNNEL_PID_FILE")"; then
+        echo "[+] Reverse tunnel supervisor: RUNNING (PID: $pid)"
+    else
+        echo "[-] Reverse tunnel supervisor: STOPPED"
+    fi
+    if [[ -f "$AUTH_KEYS" ]]; then
+        echo "[i] Authorized Machine A keys: $(wc -l < "$AUTH_KEYS")"
+    fi
+    if [[ -f "${C_KEY}.pub" ]]; then
+        echo "[i] Machine C public key: $(cat "${C_KEY}.pub")"
+    fi
+    exit 0
+fi
+
+if [[ "$ACTION" == "add-key" ]]; then
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
+    for k in "${ADD_KEYS_ONLY_ARGS[@]}"; do
+        add_authorized_key "$k"
+    done
+    exit 0
+fi
+
+if [[ -z "$B_HOST" ]]; then
+    echo "[!] --b-host <GCP_VM_IP> is required." >&2
+    print_help >&2
+    exit 1
+fi
 
 collect_authorized_keys() {
     touch "$AUTH_KEYS"
     chmod 600 "$AUTH_KEYS"
 
-    local added=0
     if [[ "${#AUTH_KEYS_ARGS[@]}" -gt 0 ]]; then
         for k in "${AUTH_KEYS_ARGS[@]}"; do
-            if add_authorized_key "$k"; then
-                added=$((added + 1))
-            fi
+            add_authorized_key "$k"
         done
     fi
 
@@ -194,19 +238,24 @@ collect_authorized_keys() {
         while IFS= read -r line || [[ -n "$line" ]]; do
             [[ -z "${line// }" ]] && continue
             [[ "$line" =~ ^[[:space:]]*# ]] && continue
-            if add_authorized_key "$line"; then
-                added=$((added + 1))
-            fi
+            add_authorized_key "$line"
         done < "$AUTH_KEYS_FILE_ARG"
     fi
 
-    if [[ "${#AUTH_KEYS_ARGS[@]}" -eq 0 ]] && [[ -z "$AUTH_KEYS_FILE_ARG" ]]; then
+    if [[ "${#AUTH_KEYS_ARGS[@]}" -eq 0 ]] && [[ -z "$AUTH_KEYS_FILE_ARG" ]] && [[ ! -s "$AUTH_KEYS" ]]; then
+        if [[ ! -t 0 ]]; then
+            echo "[!] No public key supplied and non-interactive shell detected (e.g. Kaggle cell)." >&2
+            echo "    Pass Machine A's Key [2] directly via --authorized-key:" >&2
+            echo "      bash $0 --b-host ${B_HOST} --remote-port ${REMOTE_PORT} --authorized-key \"ssh-ed25519 AAAA...\"" >&2
+            exit 1
+        fi
         echo ""
         echo "========================================================================"
         echo " STEP 1: Authorize Machine A Public Key(s) on Machine C"
         echo "========================================================================"
         echo "Paste Machine A's Target Public Key(s) (Key [2] from 'machine_a.sh init'),"
         echo "one per line. Press Enter on an empty line when finished:"
+        local added=0
         while IFS= read -r line; do
             line="$(printf '%s' "$line" | tr -d '\r')"
             if [[ -z "${line// }" ]]; then
@@ -265,7 +314,6 @@ EOF
     /usr/sbin/sshd -t -f "$SSHD_CFG"
     /usr/sbin/sshd -f "$SSHD_CFG" -E "$SSHD_LOG_FILE"
 
-    # Wait briefly for sshd PID file
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         if is_pid_alive "$SSHD_PID_FILE" >/dev/null; then
             echo "[+] Started isolated sshd on 127.0.0.1:${LOCAL_PORT} (PID: $(cat "$SSHD_PID_FILE"))"
@@ -293,7 +341,7 @@ ensure_c_key() {
     echo "========================================================================"
     echo " STEP 2: Authorize Machine C on Machine B (GCP VM)"
     echo "========================================================================"
-    echo "Machine C generated its own SSH public key:"
+    echo "Machine C public key:"
     echo ""
     echo "  ${pub}"
     echo ""
@@ -303,7 +351,7 @@ ensure_c_key() {
     echo ""
     echo "========================================================================"
 
-    if [[ "$NO_WAIT" != true ]]; then
+    if [[ "$WAIT_FOR_ENTER" == true ]] && [[ -t 0 ]]; then
         echo "Press Enter here AFTER you have added this key on Machine B..."
         read -r _ </dev/tty 2>/dev/null || read -r _ || true
     fi
@@ -349,19 +397,14 @@ EOF
     local c_user
     c_user="$(whoami)"
     echo ""
-    echo "[+] Background reverse tunnel started (Supervisor PID: ${sup_pid})"
+    echo "[+] Background reverse tunnel supervisor started (PID: ${sup_pid})"
+    echo "    Retries every 5s until Machine B authorizes Machine C's key above."
     echo "    Logs: ${TUNNEL_LOG_FILE}"
     echo ""
     echo "========================================================================"
-    echo " READY: Connect from Machine A with:"
+    echo " READY: Once Machine B has Machine C's key, connect from Machine A with:"
     echo "   bash machine_a.sh connect --b-host ${B_HOST} --b-port ${B_PORT} --b-user ${B_USER} --c-port ${REMOTE_PORT} --c-user ${c_user} --trust-new-c-host"
     echo "========================================================================"
-}
-
-install_blocker_cmd() {
-    if [[ -f "${SCRIPT_DIR}/blocker.sh" ]] && [[ -w "/usr/local/bin" ]]; then
-        ln -sf "${SCRIPT_DIR}/blocker.sh" /usr/local/bin/kaggle-ssh-blocker 2>/dev/null || true
-    fi
 }
 
 ensure_openssh

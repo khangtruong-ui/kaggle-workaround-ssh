@@ -11,6 +11,7 @@ set -euo pipefail
 SSH_DIR="${HOME}/.ssh"
 KEY_B="${SSH_DIR}/kaggle_relay_b_ed25519"
 KEY_C="${SSH_DIR}/kaggle_target_c_ed25519"
+B_KNOWN_HOSTS="${SSH_DIR}/known_hosts"
 C_KNOWN_HOSTS="${SSH_DIR}/kaggle_c_known_hosts"
 
 B_HOST=""
@@ -142,7 +143,7 @@ cmd_connect() {
     fi
 
     local proxy_cmd
-    proxy_cmd="ssh -i '${KEY_B}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p '${B_PORT}' -W %h:%p '${B_USER}@${B_HOST}'"
+    proxy_cmd="ssh -i '${KEY_B}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='${B_KNOWN_HOSTS}' -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p '${B_PORT}' -W %h:%p '${B_USER}@${B_HOST}'"
 
     echo "[*] Connecting: Machine A -> ${B_USER}@${B_HOST}:${B_PORT} -> ${C_USER}@127.0.0.1:${C_PORT}"
     echo "[i] If Machine C restarted and its host key changed, re-run with --trust-new-c-host"
@@ -195,7 +196,7 @@ Host ${alias_name}
     StrictHostKeyChecking accept-new
     ServerAliveInterval 30
     ServerAliveCountMax 3
-    ProxyCommand ssh -i ${KEY_B} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p ${B_PORT} -W %h:%p ${B_USER}@${B_HOST}
+    ProxyCommand ssh -i ${KEY_B} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${B_KNOWN_HOSTS} -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p ${B_PORT} -W %h:%p ${B_USER}@${B_HOST}
 ${end_marker}
 EOF
 
