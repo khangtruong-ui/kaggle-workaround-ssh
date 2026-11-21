@@ -187,6 +187,17 @@ sudo bash machine_b.sh status
 
 ---
 
+## Troubleshooting
+
+- **`channel 0: open failed: administratively prohibited: open failed` on Machine A**:
+  1. Re-pull and re-run `sudo bash machine_b.sh setup` on Machine B (ensures `DisableForwarding no` is set inside `Match User sshrelay` even if your GCE image sets `DisableForwarding yes` globally or in `/etc/ssh/sshd_config.d/*.conf`).
+  2. Run `sudo bash machine_b.sh status` on Machine B and verify:
+     - `disableforwarding no` and `allowtcpforwarding yes`
+     - `permitopen` includes `127.0.0.1:<your --c-port>` (default `2222..2231`)
+     - Machine A's Key [1] (`kaggle_relay_b_ed25519.pub`) is listed as `# role:machine-a` (not `# role:machine-c`). If you accidentally added Key [1] via `add-agent`, re-run `sudo bash machine_b.sh add-client --key "<KEY_1>"`.
+
+---
+
 ## Testing
 
 Run the local end-to-end & security test suite (spawns isolated localhost `sshd` instances for Machine B & Machine C and verifies tunneling, SCP, shell blocking, SSRF blocking, and `blocker.sh`):

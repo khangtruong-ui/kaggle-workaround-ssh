@@ -84,6 +84,7 @@ AuthorizedKeysFile ${TMP_DIR}/b_dir/authorized_keys
 StrictModes no
 UsePAM no
 PermitRootLogin prohibit-password
+DisableForwarding yes
 Match User ${CUR_USER}
     PubkeyAuthentication yes
     PasswordAuthentication no
@@ -94,6 +95,7 @@ Match User ${CUR_USER}
     PermitUserRC no
     AllowStreamLocalForwarding no
     GatewayPorts no
+    DisableForwarding no
     AllowTcpForwarding yes
     PermitOpen 127.0.0.1:${TUNNEL_PORT}
     PermitListen 127.0.0.1:${TUNNEL_PORT}

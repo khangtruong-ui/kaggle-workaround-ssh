@@ -200,6 +200,7 @@ Match User ${RELAY_USER}
     PermitUserRC no
     AllowStreamLocalForwarding no
     GatewayPorts no
+    DisableForwarding no
     AllowTcpForwarding yes
     PermitOpen ${permit_list}
     PermitListen ${permit_list}
@@ -221,6 +222,15 @@ EOF
         echo ""
         echo "[!] WARNING: Your ${SSHD_CONFIG} contains an 'AllowUsers' directive."
         echo "    Make sure '${RELAY_USER}' is included in AllowUsers, or sshd will deny '${RELAY_USER}'."
+    fi
+
+    local eff
+    eff="$(/usr/sbin/sshd -T -C "user=${RELAY_USER}" 2>/dev/null || true)"
+    if printf '%s\n' "$eff" | grep -qiE '^disableforwarding yes'; then
+        echo "[!] WARNING: Effective sshd config still has 'disableforwarding yes' for ${RELAY_USER}!" >&2
+    fi
+    if printf '%s\n' "$eff" | grep -qiE '^allowtcpforwarding no'; then
+        echo "[!] WARNING: Effective sshd config still has 'allowtcpforwarding no' for ${RELAY_USER}!" >&2
     fi
 }
 
@@ -382,6 +392,9 @@ cmd_status() {
         show { print }
         $0 == stop  { show=0 }
     ' "$SSHD_CONFIG"
+    echo ""
+    echo "=== Effective sshd policy for '${RELAY_USER}' ==="
+    /usr/sbin/sshd -T -C "user=${RELAY_USER}" 2>/dev/null | grep -iE '^(disableforwarding|allowtcpforwarding|gatewayports|permitty|forcecommand|permitopen|permitlisten)\b' || true
     echo ""
     echo "=== Active tunnel listeners (127.0.0.1:${PORT_START}-${PORT_END}) ==="
     if command -v ss >/dev/null 2>&1; then
