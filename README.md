@@ -1,0 +1,191 @@
+# kaggle-workaround-ssh
+
+Pure **OpenSSH + Bash** alternative to custom TCP relays for securely controlling remote Kaggle / Colab GPU & TPU notebooks (**Machine C**) from your local machine (**Machine A**) via a hardened, long-lived Google Compute Engine relay (**Machine B**).
+
+No custom server binary. No shared plaintext secrets. End-to-end encrypted SSH from Machine A to Machine C, with Machine B locked down to a forwarding-only account that cannot run shells or access internal GCP metadata.
+
+---
+
+## Architecture
+
+```
+┌──────────────────────────────────┐
+│     Machine A (Local Laptop)     │
+│  Key 1: kaggle_relay_b_ed25519   │──┐ (Hop 1: SSH -W via sshrelay)
+│  Key 2: kaggle_target_c_ed25519  │──┼───────────────────────────────────┐
+└──────────────────────────────────┘  │                                   │
+                                      ▼                                   │
+═══════════════════════════════════════════════════════════════════════   │
+│           Machine B (Google Compute Engine VM - Always On)          │   │
+│  User: sshrelay (nologin, read-only home, no TTY, no shell)         │   │
+│  Listens ONLY on standard SSH (:22)                                 │   │
+│  Reverse tunnel bound ONLY on 127.0.0.1:2222..2231                  │   │
+═══════════════════════════════════════════════════════════════════════   │
+                                      ▲                                   │
+                                      │ (ssh -R 127.0.0.1:2222:...)       │
+┌──────────────────────────────────┐  │                                   │
+│    Machine C (Kaggle / Colab)    │──┘                                   │
+│  Isolated sshd on 127.0.0.1:2222 │◄─── End-to-End Encrypted SSH ────────┘
+│  Background reverse tunnel loop  │
+│  blocker.sh (holds .ipynb cell)  │
+└──────────────────────────────────┘
+```
+
+### Why this is secure for a long-lived Google Cloud VM
+1. **Zero custom network daemons**: Machine B only runs battle-tested `sshd` on port `22`.
+2. **Hardened `sshrelay` account on Machine B**:
+   - Shell is `/usr/sbin/nologin`, password is locked, home/authorized_keys are owned by `root:sshrelay` (`0750`/`0640`) so `sshrelay` cannot modify its own keys.
+   - `Match User sshrelay` disables TTY, X11, agent forwarding, user-rc, stream-local forwarding, `GatewayPorts`, and sets `ForceCommand /usr/sbin/nologin`.
+   - **SSRF / GCP Metadata protection**: `PermitOpen` and per-key `permitopen` restrict forwarding strictly to `127.0.0.1:2222..2231` — blocking access to `169.254.169.254` (GCP metadata token endpoint) and all other local/LAN services.
+   - **Least-privilege per-key roles**:
+     - Machine A's key can **only** forward to `127.0.0.1:2222..2231` (`permitlisten="127.0.0.1:1"` blocks listening).
+     - Machine C's ephemeral key can **only** reverse-listen on its single assigned port `127.0.0.1:<port>` (`permitopen="127.0.0.1:1"` blocks all outbound/local forwards from B).
+3. **End-to-End SSH Security**: Machine B **never** possesses Machine A's target key (`kaggle_target_c_ed25519`) and cannot decrypt or log into Machine C.
+4. **Public-Key-Only Manual Exchange**: Public keys are generated locally on each machine; private keys never leave the machine where they were created.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and GCP firewall checklist.
+
+---
+
+## Quick Start (Careful Step-by-Step)
+
+### Step 1 — Machine A (Local Server / Laptop): Generate Keys
+
+```bash
+git clone https://github.com/khangtruong-ui/kaggle-workaround-ssh.git
+cd kaggle-workaround-ssh
+bash machine_a.sh init
+```
+
+This creates two separate ed25519 keys in `~/.ssh/`:
+- `~/.ssh/kaggle_relay_b_ed25519` — **Key [1]** (authenticates ONLY to Machine B's `sshrelay` user)
+- `~/.ssh/kaggle_target_c_ed25519` — **Key [2]** (authenticates end-to-end to Machine C)
+
+Keep the terminal open (or run `bash machine_a.sh show-keys` later) so you can copy-paste **Key [1]** and **Key [2]**.
+
+---
+
+### Step 2 — Machine B (Google Compute Engine VM): Create Hardened Relay Account
+
+SSH into your GCE VM using your normal admin user, then run:
+
+```bash
+git clone https://github.com/khangtruong-ui/kaggle-workaround-ssh.git
+cd kaggle-workaround-ssh
+sudo bash machine_b.sh setup
+```
+
+When prompted:
+- Paste **Key [1]** (`kaggle_relay_b_ed25519.pub`) from Machine A.
+- Note down the **Host Key Fingerprints** printed at the end so you can verify Machine B on first connection.
+
+> [!IMPORTANT]
+> **Careful check on Machine B:**
+> - Never add `sshrelay` to `sudo` or any privileged group.
+> - If your `/etc/ssh/sshd_config` uses an `AllowUsers` whitelist globally, make sure `sshrelay` is listed in it (`machine_b.sh` will warn you if it detects `AllowUsers`).
+> - In GCP VPC Firewall, keep **only TCP port 22** (or your custom SSH port) open—ideally restricted to your IP or trusted ranges if static, though SSH pubkey-only auth protects it on public IPs too.
+
+---
+
+### Step 3 — Machine C (Kaggle / Colab `.ipynb` Notebook): Start Isolated SSHD & Background Reverse Tunnel
+
+In a Kaggle notebook code cell:
+
+```python
+!git clone https://github.com/khangtruong-ui/kaggle-workaround-ssh.git
+!bash kaggle-workaround-ssh/machine_c.sh \
+    --b-host <YOUR_GCP_VM_IP> \
+    --remote-port 2222 \
+    --block
+```
+
+During execution, `machine_c.sh` will:
+1. Install `openssh-server` / `openssh-client` if missing.
+2. **Ask for Machine A's public key(s)**: paste **Key [2]** (`kaggle_target_c_ed25519.pub`) and press Enter on an empty line.
+   *(Tip: You can also pass `--authorized-key "ssh-ed25519 AAAA..."` directly in the command to skip this prompt.)*
+3. Start an isolated `sshd` listening **only** on `127.0.0.1:2222`.
+4. Generate Machine C's own ephemeral keypair and print a ready-to-paste command for Machine B:
+   ```bash
+   sudo bash machine_b.sh add-agent --port 2222 --name kaggle --key "ssh-ed25519 AAAA..."
+   ```
+5. Run that `add-agent` command on **Machine B**, then press **Enter** in the Kaggle cell!
+6. `machine_c.sh` launches a detached auto-reconnecting reverse SSH tunnel in the background (`~/.kaggle-workaround-ssh/tunnel.log`) and—because `--block` was passed—runs `blocker.sh` to keep the Kaggle session alive with ~0% CPU usage.
+
+#### Unblocking / Running Other Notebook Cells First
+If you want the setup cell to return immediately so you can run other notebook cells before blocking:
+```python
+# Cell 1: Start sshd + background reverse tunnel and return immediately
+!bash kaggle-workaround-ssh/machine_c.sh --b-host <YOUR_GCP_VM_IP> --remote-port 2222
+
+# Cell 2..N: Other notebook cells...
+
+# Final Cell: Keep Kaggle session alive until you stop it via SSH
+!bash kaggle-workaround-ssh/blocker.sh
+```
+
+---
+
+### Step 4 — Machine A: Connect to Machine C via Machine B
+
+```bash
+bash machine_a.sh connect --b-host <YOUR_GCP_VM_IP> --c-port 2222 --trust-new-c-host
+```
+
+Or save a permanent SSH alias (works with `ssh`, `scp`, `rsync`, and VS Code Remote-SSH):
+
+```bash
+bash machine_a.sh config --alias kaggle1 --b-host <YOUR_GCP_VM_IP> --c-port 2222
+ssh kaggle1
+```
+
+*(Note: `--trust-new-c-host` or `bash machine_a.sh reset-hostkey --c-port 2222` clears the previous Kaggle session's `[127.0.0.1]:2222` host key from `~/.ssh/kaggle_c_known_hosts` when you launch a new Kaggle notebook, while keeping Machine B's host key strictly verified in `~/.ssh/known_hosts`.)*
+
+### Ending the Kaggle Session Cleanly from Your SSH Shell
+
+Inside your SSH shell on Machine C, stop `blocker.sh` cleanly so the final `.ipynb` cell finishes with exit code `0` and releases the Kaggle session:
+
+```bash
+kaggle-ssh-blocker --stop
+# or:
+bash ~/kaggle-workaround-ssh/blocker.sh --stop
+```
+
+---
+
+## Managing Multiple Concurrent Kaggle Instances
+
+Machine B reserves ports `2222` through `2231` by default (10 concurrent Kaggle/Colab instances; adjustable via `--port-start` / `--port-end` in `machine_b.sh setup`).
+
+- **Kaggle #1**: `--remote-port 2222` on C -> `sudo bash machine_b.sh add-agent --port 2222 --name kaggle1 --key "..."` -> `--c-port 2222` on A.
+- **Kaggle #2**: `--remote-port 2223` on C -> `sudo bash machine_b.sh add-agent --port 2223 --name kaggle2 --key "..."` -> `--c-port 2223` on A.
+
+Revoke an old/expired Kaggle key on Machine B anytime:
+```bash
+sudo bash machine_b.sh remove-agent --port 2222
+sudo bash machine_b.sh status
+```
+
+---
+
+## CLI Reference
+
+| Script | Key Commands / Flags |
+|---|---|
+| `machine_a.sh` | `init`, `show-keys`, `connect --b-host <IP> [--c-port 2222] [--trust-new-c-host]`, `config --alias <name> --b-host <IP>`, `reset-hostkey` |
+| `machine_b.sh` | `setup`, `add-client`, `add-agent --port <P> --key "<PUB>"`, `remove-agent --port <P>`, `list-keys`, `status`, `uninstall [--purge-user]` |
+| `machine_c.sh` | `--b-host <IP> [--remote-port 2222] [--authorized-key "<PUB>"] [--no-wait] [--block]`, `--status`, `--stop` |
+| `blocker.sh` | *(default: block cell)*, `--stop` / `--unblock`, `--status`, `--quiet` |
+
+---
+
+## Testing
+
+Run the local end-to-end & security test suite (spawns isolated localhost `sshd` instances for Machine B & Machine C and verifies tunneling, SCP, shell blocking, SSRF blocking, and `blocker.sh`):
+
+```bash
+bash test_e2e.sh
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
