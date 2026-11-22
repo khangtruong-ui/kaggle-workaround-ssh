@@ -22,6 +22,9 @@ C_USER="root"
 ALIAS_NAME=""
 FORCE=false
 RESET_HOSTKEY=false
+USE_TMUX=false
+TMUX_SESSION="kaggle"
+AUTO_RECONNECT=false
 EXTRA_SSH_ARGS=()
 
 print_help() {
@@ -44,13 +47,16 @@ Options:
   --key-b <path>        Override key for Machine B (default: ~/.ssh/kaggle_relay_b_ed25519)
   --key-c <path>        Override key for Machine C (default: ~/.ssh/kaggle_target_c_ed25519)
   --alias <name>        SSH config alias name for 'config' (default: kaggle-c)
+  --tmux                Attach/create persistent tmux session on Machine C (survives drops!)
+  --tmux-session <name> tmux session name (default: kaggle; implies --tmux)
+  --reconnect           Auto-reconnect on random network drops (exit 255); Ctrl+B D / exit quits
   --trust-new-c-host    Clear old [127.0.0.1]:<c-port> host key before connecting
   --force               Overwrite existing keys during 'init'
   -h, --help            Show this help
 
 Examples:
   $0 init
-  $0 connect --b-host 34.12.34.56 --c-port 2222
+  $0 connect --b-host 34.12.34.56 --c-port 2222 --tmux --reconnect
   $0 connect --b-host 34.12.34.56 --c-port 2222 --trust-new-c-host
   $0 config --alias kaggle1 --b-host 34.12.34.56 --c-port 2222
 EOF
@@ -143,22 +149,65 @@ cmd_connect() {
     fi
 
     local proxy_cmd
-    proxy_cmd="ssh -i '${KEY_B}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='${B_KNOWN_HOSTS}' -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p '${B_PORT}' -W %h:%p '${B_USER}@${B_HOST}'"
+    proxy_cmd="ssh -i '${KEY_B}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='${B_KNOWN_HOSTS}' -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=10 -p '${B_PORT}' -W %h:%p '${B_USER}@${B_HOST}'"
 
     echo "[*] Connecting: Machine A -> ${B_USER}@${B_HOST}:${B_PORT} -> ${C_USER}@127.0.0.1:${C_PORT}"
     echo "[i] If Machine C restarted and its host key changed, re-run with --trust-new-c-host"
 
-    exec ssh \
-        -i "$KEY_C" \
-        -o IdentitiesOnly=yes \
-        -o ServerAliveInterval=30 \
-        -o ServerAliveCountMax=3 \
-        -o StrictHostKeyChecking=accept-new \
-        -o UserKnownHostsFile="$C_KNOWN_HOSTS" \
-        -o ProxyCommand="$proxy_cmd" \
-        -p "$C_PORT" \
-        ${EXTRA_SSH_ARGS[@]+"${EXTRA_SSH_ARGS[@]}"} \
-        "${C_USER}@127.0.0.1"
+    local ssh_base=(
+        ssh
+        -i "$KEY_C"
+        -o IdentitiesOnly=yes
+        -o ServerAliveInterval=10
+        -o ServerAliveCountMax=3
+        -o TCPKeepAlive=yes
+        -o ConnectTimeout=10
+        -o StrictHostKeyChecking=accept-new
+        -o UserKnownHostsFile="$C_KNOWN_HOSTS"
+        -o ProxyCommand="$proxy_cmd"
+        -p "$C_PORT"
+    )
+
+    local ssh_extra_opts=()
+    local remote_cmd=()
+    if [[ "${#EXTRA_SSH_ARGS[@]}" -gt 0 ]]; then
+        case "${EXTRA_SSH_ARGS[0]}" in
+            -*) ssh_extra_opts=("${EXTRA_SSH_ARGS[@]}") ;;
+            *) remote_cmd=("${EXTRA_SSH_ARGS[@]}") ;;
+        esac
+    fi
+    if [[ "$USE_TMUX" == true ]]; then
+        local safe_sess
+        safe_sess="$(printf '%s' "$TMUX_SESSION" | tr -cd 'A-Za-z0-9._-')"
+        [[ -n "$safe_sess" ]] || safe_sess="kaggle"
+        ssh_base+=(-t)
+        remote_cmd=("if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s '${safe_sess}'; else exec \"\${SHELL:-/bin/bash}\" -l; fi")
+    fi
+
+    if [[ "$AUTO_RECONNECT" != true ]]; then
+        exec "${ssh_base[@]}" \
+            ${ssh_extra_opts[@]+"${ssh_extra_opts[@]}"} \
+            "${C_USER}@127.0.0.1" \
+            ${remote_cmd[@]+"${remote_cmd[@]}"}
+    fi
+
+    echo "[i] Auto-reconnect enabled (detach tmux with Ctrl+B then D, or type 'exit' to quit)."
+    local stop_loop=false
+    trap 'stop_loop=true' INT TERM
+    while [[ "$stop_loop" != true ]]; do
+        local rc=0
+        "${ssh_base[@]}" \
+            ${ssh_extra_opts[@]+"${ssh_extra_opts[@]}"} \
+            "${C_USER}@127.0.0.1" \
+            ${remote_cmd[@]+"${remote_cmd[@]}"} || rc=$?
+        if [[ "$rc" -eq 0 ]] || [[ "$stop_loop" == true ]]; then
+            break
+        fi
+        echo ""
+        echo "[!] Connection dropped (exit ${rc}). Reconnecting in 3s... (Ctrl+C to stop)"
+        sleep 3 || break
+    done
+    trap - INT TERM
 }
 
 cmd_config() {
@@ -194,9 +243,10 @@ Host ${alias_name}
     IdentitiesOnly yes
     UserKnownHostsFile ${C_KNOWN_HOSTS}
     StrictHostKeyChecking accept-new
-    ServerAliveInterval 30
+    ServerAliveInterval 10
     ServerAliveCountMax 3
-    ProxyCommand ssh -i ${KEY_B} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${B_KNOWN_HOSTS} -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p ${B_PORT} -W %h:%p ${B_USER}@${B_HOST}
+    TCPKeepAlive yes
+    ProxyCommand ssh -i ${KEY_B} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${B_KNOWN_HOSTS} -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -p ${B_PORT} -W %h:%p ${B_USER}@${B_HOST}
 ${end_marker}
 EOF
 
@@ -229,6 +279,9 @@ while [[ "$#" -gt 0 ]]; do
         --key-b) KEY_B="$2"; shift ;;
         --key-c) KEY_C="$2"; shift ;;
         --alias) ALIAS_NAME="$2"; shift ;;
+        --tmux) USE_TMUX=true ;;
+        --tmux-session) USE_TMUX=true; TMUX_SESSION="$2"; shift ;;
+        --reconnect|--resilient) AUTO_RECONNECT=true ;;
         --trust-new-c-host|--reset-hostkey) RESET_HOSTKEY=true ;;
         --force) FORCE=true ;;
         -h|--help) print_help; exit 0 ;;

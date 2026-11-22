@@ -123,24 +123,53 @@ stop_services() {
 }
 
 ensure_openssh() {
-    if [[ -x /usr/sbin/sshd ]] && command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
+    local need_pkgs=()
+    if [[ ! -x /usr/sbin/sshd ]] || ! command -v ssh >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+        need_pkgs+=(openssh-server openssh-client)
+    fi
+    if ! command -v tmux >/dev/null 2>&1; then
+        need_pkgs+=(tmux)
+    fi
+    if [[ "${#need_pkgs[@]}" -eq 0 ]]; then
         return 0
     fi
-    echo "[*] Installing openssh-server and openssh-client..."
+    echo "[*] Installing packages: ${need_pkgs[*]}..."
     if [[ "$(id -u)" -eq 0 ]]; then
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq openssh-server openssh-client
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq "${need_pkgs[@]}"
     elif command -v sudo >/dev/null 2>&1; then
-        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo apt-get install -y -qq openssh-server openssh-client
+        sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo apt-get install -y -qq "${need_pkgs[@]}"
     else
-        echo "[!] Cannot install openssh-server without root/sudo." >&2
+        echo "[!] Cannot install ${need_pkgs[*]} without root/sudo." >&2
         exit 1
     fi
 }
 
 install_blocker_cmd() {
-    if [[ -f "${SCRIPT_DIR}/blocker.sh" ]] && [[ -w "/usr/local/bin" ]]; then
-        ln -sf "${SCRIPT_DIR}/blocker.sh" /usr/local/bin/kaggle-ssh-blocker 2>/dev/null || true
-    fi
+    [[ -f "${SCRIPT_DIR}/blocker.sh" ]] || return 0
+    chmod +x "${SCRIPT_DIR}/blocker.sh" 2>/dev/null || true
+
+    local dest_dirs=("/usr/local/bin" "/usr/bin")
+    for d in "${dest_dirs[@]}"; do
+        if [[ -d "$d" ]]; then
+            if [[ -w "$d" ]]; then
+                cp -f "${SCRIPT_DIR}/blocker.sh" "${d}/kaggle-ssh-blocker" 2>/dev/null && chmod 755 "${d}/kaggle-ssh-blocker" 2>/dev/null || true
+            elif [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+                sudo cp -f "${SCRIPT_DIR}/blocker.sh" "${d}/kaggle-ssh-blocker" 2>/dev/null && sudo chmod 755 "${d}/kaggle-ssh-blocker" 2>/dev/null || true
+            fi
+        fi
+    done
+
+    mkdir -p "${HOME}/.local/bin"
+    cp -f "${SCRIPT_DIR}/blocker.sh" "${HOME}/.local/bin/kaggle-ssh-blocker"
+    chmod 755 "${HOME}/.local/bin/kaggle-ssh-blocker"
+
+    local path_line='export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"'
+    for rc in "${HOME}/.bashrc" "${HOME}/.profile"; do
+        touch "$rc"
+        if ! grep -Fq "$path_line" "$rc" 2>/dev/null; then
+            printf '\n%s\n' "$path_line" >> "$rc"
+        fi
+    done
 }
 
 validate_pubkey() {
@@ -369,7 +398,7 @@ while true; do
     ssh -N -T \
         -o BatchMode=yes \
         -o ExitOnForwardFailure=yes \
-        -o ServerAliveInterval=15 \
+        -o ServerAliveInterval=10 \
         -o ServerAliveCountMax=3 \
         -o TCPKeepAlive=yes \
         -o StrictHostKeyChecking=accept-new \

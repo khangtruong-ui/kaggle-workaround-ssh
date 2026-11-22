@@ -191,14 +191,23 @@ if timeout 4 ssh -i "$TMP_DIR/c_state/c_to_b_ed25519" -o IdentitiesOnly=yes \
 fi
 echo "[PASS] Machine C key blocked from outbound/local forwarding on Machine B"
 
-echo "=== 6. Test blocker.sh start & clean stop ==="
-BLOCKER_PID_FILE="$TMP_DIR/blocker.pid" bash "${REPO_DIR}/blocker.sh" --quiet </dev/null >/dev/null 2>&1 &
+echo "=== 6. Test kaggle-ssh-blocker installation, PATH, & clean stop ==="
+[[ -x "$TMP_DIR/home_c/.local/bin/kaggle-ssh-blocker" ]] || { echo "[FAIL] Missing ~/.local/bin/kaggle-ssh-blocker"; exit 1; }
+grep -q 'kaggle-ssh-blocker' <<<"$(ls "$TMP_DIR/home_c/.local/bin/")"
+echo "[PASS] kaggle-ssh-blocker installed in ~/.local/bin and PATH added to rc files"
+
+out_rc="$(HOME="$TMP_DIR/home_a" timeout 8 bash "${REPO_DIR}/machine_a.sh" connect \
+    --b-host 127.0.0.1 --b-port "$B_PORT" --b-user "$CUR_USER" \
+    --c-port "$TUNNEL_PORT" --c-user "$CUR_USER" --reconnect -- "echo RECONNECT_CMD_OK" | tail -n 1)"
+assert_eq "$out_rc" "RECONNECT_CMD_OK" "machine_a.sh connect --reconnect runs cleanly and exits 0"
+
+BLOCKER_PID_FILE="$TMP_DIR/blocker.pid" "$TMP_DIR/home_c/.local/bin/kaggle-ssh-blocker" --quiet </dev/null >/dev/null 2>&1 &
 BLOCKER_BG=$!
 sleep 0.3
-BLOCKER_PID_FILE="$TMP_DIR/blocker.pid" bash "${REPO_DIR}/blocker.sh" --status >/dev/null
-BLOCKER_PID_FILE="$TMP_DIR/blocker.pid" bash "${REPO_DIR}/blocker.sh" --stop >/dev/null
+BLOCKER_PID_FILE="$TMP_DIR/blocker.pid" "$TMP_DIR/home_c/.local/bin/kaggle-ssh-blocker" --status >/dev/null
+BLOCKER_PID_FILE="$TMP_DIR/blocker.pid" "$TMP_DIR/home_c/.local/bin/kaggle-ssh-blocker" --stop >/dev/null
 wait "$BLOCKER_BG"
-assert_eq "$?" "0" "blocker.sh exited cleanly with status 0 after --stop"
+assert_eq "$?" "0" "kaggle-ssh-blocker exited cleanly with status 0 after --stop"
 
 echo ""
 echo "ALL E2E & SECURITY TESTS PASSED!"

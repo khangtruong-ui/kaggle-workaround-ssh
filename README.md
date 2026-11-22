@@ -136,16 +136,27 @@ Run your other notebook cells if needed, then run `blocker.sh` in the final cell
 
 ### Step 4 — Machine A: Connect to Machine C via Machine B
 
+Recommended (survives Wi-Fi drops, IP changes, and laptop sleep automatically):
 ```bash
-bash machine_a.sh connect --b-host <YOUR_GCP_VM_IP> --c-port 2222 --trust-new-c-host
+bash machine_a.sh connect --b-host <YOUR_GCP_VM_IP> --c-port 2222 --tmux --reconnect --trust-new-c-host
 ```
 
-Or save a permanent SSH alias (works with `ssh`, `scp`, `rsync`, and VS Code Remote-SSH):
+Or plain SSH / save a permanent SSH alias (works with `ssh`, `scp`, `rsync`, and VS Code Remote-SSH):
 
 ```bash
+bash machine_a.sh connect --b-host <YOUR_GCP_VM_IP> --c-port 2222 --trust-new-c-host
+
+# Or save an alias:
 bash machine_a.sh config --alias kaggle1 --b-host <YOUR_GCP_VM_IP> --c-port 2222
 ssh kaggle1
 ```
+
+#### Surviving Random Internet Drops (`--tmux --reconnect`)
+> **Why `tmux + --reconnect` instead of `mosh`?**  
+> Tools like `mosh` require direct **UDP** ports (`60000–61000`), which OpenSSH TCP forwarding (`-W` / `-R`) cannot tunnel and Kaggle blocks behind NAT. Instead, `--tmux --reconnect` gives you the same drop-proof workflow over the single-port SSH tunnel:
+> - **Machine C** runs `tmux` (`machine_c.sh --install-only` installs `tmux` automatically) and keeps its reverse tunnel alive with `ServerAliveInterval=10` + 5s auto-retry.
+> - **Machine A** detects dropped connections (`exit 255`) within ~30s and automatically reconnects right back into the exact same `tmux` session.
+> - Press **`Ctrl+B` then `D`** to detach cleanly without stopping background jobs (exits `0` without reconnecting).
 
 *(Note: `--trust-new-c-host` or `bash machine_a.sh reset-hostkey --c-port 2222` clears the previous Kaggle session's `[127.0.0.1]:2222` host key from `~/.ssh/kaggle_c_known_hosts` when you launch a new Kaggle notebook, while keeping Machine B's host key strictly verified in `~/.ssh/known_hosts`.)*
 
@@ -158,6 +169,8 @@ kaggle-ssh-blocker --stop
 # or:
 bash ~/kaggle-workaround-ssh/blocker.sh --stop
 ```
+
+`machine_c.sh` installs `kaggle-ssh-blocker` into `/usr/bin/`, `/usr/local/bin/`, and `~/.local/bin/` (and adds `~/.local/bin` + `/usr/local/bin` to `~/.bashrc` and `~/.profile`).
 
 ---
 
@@ -180,7 +193,7 @@ sudo bash machine_b.sh status
 
 | Script | Key Commands / Flags |
 |---|---|
-| `machine_a.sh` | `init`, `show-keys`, `connect --b-host <IP> [--c-port 2222] [--trust-new-c-host]`, `config --alias <name> --b-host <IP>`, `reset-hostkey` |
+| `machine_a.sh` | `init`, `show-keys`, `connect --b-host <IP> [--c-port 2222] [--tmux] [--reconnect] [--trust-new-c-host]`, `config --alias <name> --b-host <IP>`, `reset-hostkey` |
 | `machine_b.sh` | `setup`, `add-client`, `add-agent --port <P> --key "<PUB>"`, `remove-agent --port <P>`, `list-keys`, `status`, `uninstall [--purge-user]` |
 | `machine_c.sh` | `--install-only`, `--b-host <IP> [--remote-port 2222] --authorized-key "<PUB>" [--block]`, `--add-key "<PUB>"`, `--status`, `--stop` |
 | `blocker.sh` | *(default: block cell)*, `--stop` / `--unblock`, `--status`, `--quiet` |
