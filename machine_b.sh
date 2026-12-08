@@ -24,6 +24,15 @@ AGENT_KEY=""
 AGENT_PORT="2222"
 AGENT_NAME="kaggle-1"
 PURGE_USER=false
+KEY_OUT_MODE="default"
+GEN_TMP_DIR=""
+
+cleanup_gen_tmp() {
+    if [[ -n "${GEN_TMP_DIR:-}" ]]; then
+        rm -rf "$GEN_TMP_DIR"
+    fi
+}
+trap cleanup_gen_tmp EXIT
 
 print_help() {
     cat <<EOF
@@ -33,6 +42,7 @@ Commands:
   setup          Create hardened '${RELAY_USER}' account, configure sshd, add Machine A key
   add-client     Authorize a Machine A public key (port-forwarding only)
   add-agent      Authorize a Machine C public key (reverse-listen on one port only)
+  gen-agent-key  Generate a Machine C keypair, authorize pubkey silently, print private key
   remove-agent   Revoke a Machine C public key by --port or --name
   list-keys      List authorized keys and their roles/ports
   status         Inspect '${RELAY_USER}' account, sshd config, and active relay ports
@@ -45,12 +55,15 @@ Options:
   --key <pubkey>       SSH public key string (for add-client / add-agent / setup)
   --port <port>        Assigned tunnel port for Machine C (default: 2222)
   --name <label>       Friendly label for Machine C key (default: kaggle-1)
+  --raw                With 'gen-agent-key', print only the raw PEM private key to stdout
+  --base64             With 'gen-agent-key', print only the single-line base64 private key to stdout
   --purge-user         With 'uninstall', also delete '${RELAY_USER}' user and home dir
   -h, --help           Show this help
 
 Examples:
   sudo $0 setup
   sudo $0 add-agent --port 2222 --name kaggle-tpu --key "ssh-ed25519 AAAA..."
+  sudo $0 gen-agent-key --port 2222 --name kaggle-tpu
   sudo $0 remove-agent --port 2222
   sudo $0 status
 EOF
@@ -352,6 +365,83 @@ cmd_add_agent() {
     add_agent_key_line "$AGENT_KEY" "$AGENT_PORT" "$AGENT_NAME"
 }
 
+cmd_gen_agent_key() {
+    require_root
+    validate_port "$AGENT_PORT"
+    if (( AGENT_PORT < PORT_START || AGENT_PORT > PORT_END )); then
+        echo "[!] Port ${AGENT_PORT} is outside configured range ${PORT_START}-${PORT_END}." >&2
+        echo "    Pass --port-start/--port-end to expand, or pick a port in ${PORT_START}-${PORT_END}." >&2
+        exit 1
+    fi
+    local auth_file
+    auth_file="$(auth_keys_path)"
+    if ! id "$RELAY_USER" >/dev/null 2>&1 || [[ ! -f "$auth_file" ]]; then
+        echo "[!] Relay user '${RELAY_USER}' is not configured yet. Run 'sudo $0 setup' first." >&2
+        exit 1
+    fi
+
+    local safe_name
+    safe_name="$(printf '%s' "$AGENT_NAME" | tr -cd 'A-Za-z0-9._-')"
+    [[ -n "$safe_name" ]] || safe_name="kaggle-1"
+
+    GEN_TMP_DIR="$(mktemp -d)"
+    chmod 700 "$GEN_TMP_DIR"
+
+    (
+        umask 077
+        ssh-keygen -t ed25519 -N "" -C "machine-c-${safe_name}-port-${AGENT_PORT}" -f "${GEN_TMP_DIR}/key" -q
+    )
+
+    local pub_key priv_key priv_b64
+    pub_key="$(cat "${GEN_TMP_DIR}/key.pub")"
+    priv_key="$(cat "${GEN_TMP_DIR}/key")"
+    priv_b64="$(base64 < "${GEN_TMP_DIR}/key" | tr -d '\r\n')"
+
+    rm -rf "$GEN_TMP_DIR"
+    GEN_TMP_DIR=""
+
+    if [[ "$KEY_OUT_MODE" == "raw" ]] || [[ "$KEY_OUT_MODE" == "base64" ]]; then
+        add_agent_key_line "$pub_key" "$AGENT_PORT" "$AGENT_NAME" >&2
+    else
+        add_agent_key_line "$pub_key" "$AGENT_PORT" "$AGENT_NAME"
+    fi
+
+    case "$KEY_OUT_MODE" in
+        raw)
+            printf '%s\n' "$priv_key"
+            ;;
+        base64)
+            printf '%s\n' "$priv_b64"
+            ;;
+        *)
+            echo ""
+            echo "========================================================================"
+            echo " MACHINE C PRIVATE KEY (Port ${AGENT_PORT}, Label '${safe_name}')"
+            echo " Public key was silently authorized in ${auth_file}."
+            echo " Private key was NOT saved on Machine B."
+            echo "========================================================================"
+            echo ""
+            echo "[1] Single-line Base64 (recommended for Kaggle !bash cells):"
+            echo "------------------------------------------------------------------------"
+            printf '%s\n' "$priv_b64"
+            echo "------------------------------------------------------------------------"
+            echo ""
+            echo "[2] Raw OpenSSH Private Key (PEM):"
+            echo "------------------------------------------------------------------------"
+            printf '%s\n' "$priv_key"
+            echo "------------------------------------------------------------------------"
+            echo ""
+            echo "[i] Example Machine C command (Kaggle cell):"
+            echo "  !bash kaggle-workaround-ssh/machine_c.sh \\"
+            echo "      --b-host <MACHINE_B_IP> \\"
+            echo "      --remote-port ${AGENT_PORT} \\"
+            echo "      --authorized-key \"<MACHINE_A_KEY_2>\" \\"
+            echo "      --private-key \"${priv_b64}\""
+            echo ""
+            ;;
+    esac
+}
+
 cmd_remove_agent() {
     require_root
     local auth_file
@@ -439,6 +529,8 @@ while [[ "$#" -gt 0 ]]; do
         --key) CLIENT_KEY="$2"; AGENT_KEY="$2"; shift ;;
         --port) AGENT_PORT="$2"; shift ;;
         --name) AGENT_NAME="$2"; shift ;;
+        --raw|--pem) KEY_OUT_MODE="raw" ;;
+        --base64|--b64) KEY_OUT_MODE="base64" ;;
         --purge-user) PURGE_USER=true ;;
         -h|--help) print_help; exit 0 ;;
         *) echo "[!] Unknown option: $1" >&2; print_help >&2; exit 1 ;;
@@ -450,6 +542,7 @@ case "$COMMAND" in
     setup) cmd_setup ;;
     add-client) cmd_add_client ;;
     add-agent) cmd_add_agent ;;
+    gen-agent-key|gen-agent) cmd_gen_agent_key ;;
     remove-agent) cmd_remove_agent ;;
     list-keys) cmd_list_keys ;;
     status) cmd_status ;;

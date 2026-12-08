@@ -26,6 +26,12 @@ USE_TMUX=false
 TMUX_SESSION="kaggle"
 AUTO_RECONNECT=false
 EXTRA_SSH_ARGS=()
+WAIT_INTERVAL="5"
+WAIT_TIMEOUT="0"
+WAIT_BEFORE_EXEC=false
+EXEC_CMD=""
+QUIET=false
+NO_STDIN=false
 
 print_help() {
     cat <<EOF
@@ -35,6 +41,8 @@ Commands:
   init            Generate Machine A SSH keys (for Machine B & Machine C)
   show-keys       Print existing public keys for copy-pasting
   connect         SSH to Machine C through Machine B (ProxyCommand)
+  wait            Wait until Machine C is reachable through Machine B, then echo ready & exit 0
+  exec            Run an immediate non-interactive command on Machine C (clean stdout, agent-friendly)
   config          Save/update an SSH alias in ~/.ssh/config (enables ssh/scp/VS Code)
   reset-hostkey   Clear saved Machine C host key for a tunnel port (after Kaggle restart)
 
@@ -51,6 +59,12 @@ Options:
   --tmux-session <name> tmux session name (default: kaggle; implies --tmux)
   --reconnect           Auto-reconnect on random network drops (exit 255); Ctrl+B D / exit quits
   --trust-new-c-host    Clear old [127.0.0.1]:<c-port> host key before connecting
+  -c, --cmd <cmd>       Remote command string for 'exec' (alternative to '-- <cmd...>')
+  --wait                With 'exec', wait for Machine C to come online before executing
+  --interval <sec>      Poll interval in seconds for 'wait' / 'exec --wait' (default: 5)
+  --timeout <sec>       Max seconds to wait (0 = wait forever, default: 0)
+  -n, --no-stdin        Redirect stdin from /dev/null in 'exec'
+  -q, --quiet           Suppress status/progress messages on stderr
   --force               Overwrite existing keys during 'init'
   -h, --help            Show this help
 
@@ -58,6 +72,9 @@ Examples:
   $0 init
   $0 connect --b-host 34.12.34.56 --c-port 2222 --tmux --reconnect
   $0 connect --b-host 34.12.34.56 --c-port 2222 --trust-new-c-host
+  $0 wait --b-host 34.12.34.56 --c-port 2222 --c-user root --trust-new-c-host
+  $0 exec --b-host 34.12.34.56 --c-port 2222 --c-user root --trust-new-c-host -- "nvidia-smi"
+  $0 exec --b-host 34.12.34.56 --c-port 2222 --c-user root --trust-new-c-host --wait -c "hostname && nvidia-smi"
   $0 config --alias kaggle1 --b-host 34.12.34.56 --c-port 2222
 EOF
 }
@@ -126,14 +143,17 @@ cmd_init() {
 }
 
 clear_c_hostkey() {
+    local quiet_mode="${1:-}"
     ensure_ssh_dir
     if [[ -f "$C_KNOWN_HOSTS" ]]; then
         ssh-keygen -R "[127.0.0.1]:${C_PORT}" -f "$C_KNOWN_HOSTS" >/dev/null 2>&1 || true
-        echo "[*] Cleared saved Machine C host key for [127.0.0.1]:${C_PORT}"
+        if [[ "$quiet_mode" != "quiet" ]]; then
+            echo "[*] Cleared saved Machine C host key for [127.0.0.1]:${C_PORT}"
+        fi
     fi
 }
 
-cmd_connect() {
+validate_connect_prereqs() {
     require_cmd ssh
     ensure_ssh_dir
     if [[ -z "$B_HOST" ]]; then
@@ -144,12 +164,191 @@ cmd_connect() {
         echo "[!] SSH keys missing ($KEY_B / $KEY_C). Run '$0 init' first." >&2
         exit 1
     fi
+}
+
+build_proxy_cmd() {
+    local mode="${1:-interactive}"
+    local timeout_s="${2:-10}"
+    local batch_opts=""
+    if [[ "$mode" == "batch" ]]; then
+        batch_opts=" -o BatchMode=yes -o LogLevel=ERROR"
+    fi
+    printf "ssh -i '%s' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='%s'%s -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=%s -p '%s' -W %%h:%%p '%s@%s'" \
+        "$KEY_B" "$B_KNOWN_HOSTS" "$batch_opts" "$timeout_s" "$B_PORT" "$B_USER" "$B_HOST"
+}
+
+validate_uint() {
+    local val="$1"
+    local min_val="$2"
+    local name="$3"
+    if [[ ! "$val" =~ ^[0-9]+$ ]] || [[ "$val" -lt "$min_val" ]]; then
+        echo "[!] Invalid ${name} '${val}'. Must be an integer >= ${min_val}." >&2
+        exit 1
+    fi
+}
+
+wait_for_machine_c() {
+    local emit_ready_stdout="${1:-true}"
+    validate_uint "$WAIT_INTERVAL" 1 "--interval"
+    validate_uint "$WAIT_TIMEOUT" 0 "--timeout"
+
+    local proxy_cmd
+    proxy_cmd="$(build_proxy_cmd batch 5)"
+
+    local start_ts last_heartbeat
+    start_ts="$(date +%s)"
+    last_heartbeat="$start_ts"
+
+    if [[ "$QUIET" != true ]]; then
+        if [[ "$WAIT_TIMEOUT" -gt 0 ]]; then
+            echo "[*] Waiting for Machine C (${C_USER}@127.0.0.1:${C_PORT} via ${B_USER}@${B_HOST}:${B_PORT}, timeout ${WAIT_TIMEOUT}s)..." >&2
+        else
+            echo "[*] Waiting for Machine C (${C_USER}@127.0.0.1:${C_PORT} via ${B_USER}@${B_HOST}:${B_PORT})..." >&2
+        fi
+    fi
+
+    local err_file
+    err_file="$(mktemp)"
+    trap 'rm -f "${err_file:-}"; exit 130' INT TERM
+
+    while true; do
+        if [[ "$RESET_HOSTKEY" == true ]]; then
+            clear_c_hostkey quiet
+        fi
+
+        local remote_host=""
+        local rc=0
+        remote_host="$(
+            ssh -T -n \
+                -i "$KEY_C" \
+                -o IdentitiesOnly=yes \
+                -o BatchMode=yes \
+                -o LogLevel=ERROR \
+                -o ConnectTimeout=5 \
+                -o ServerAliveInterval=5 \
+                -o ServerAliveCountMax=2 \
+                -o TCPKeepAlive=yes \
+                -o StrictHostKeyChecking=accept-new \
+                -o UserKnownHostsFile="$C_KNOWN_HOSTS" \
+                -o ProxyCommand="$proxy_cmd" \
+                -p "$C_PORT" \
+                "${C_USER}@127.0.0.1" \
+                "hostname 2>/dev/null || echo ready" 2>"$err_file"
+        )" || rc=$?
+
+        if [[ "$rc" -eq 0 ]]; then
+            local elapsed
+            elapsed=$(( $(date +%s) - start_ts ))
+            remote_host="$(printf '%s' "$remote_host" | tr -d '\r\n')"
+            [[ -n "$remote_host" ]] || remote_host="unknown"
+            rm -f "$err_file"
+            trap - INT TERM
+            if [[ "$emit_ready_stdout" == true ]]; then
+                echo "MACHINE_C_READY c_host=${remote_host} c_user=${C_USER} c_port=${C_PORT} b_host=${B_HOST} waited=${elapsed}s"
+            elif [[ "$QUIET" != true ]]; then
+                echo "[+] Machine C ready (${remote_host}, waited ${elapsed}s)" >&2
+            fi
+            return 0
+        fi
+
+        if [[ "$RESET_HOSTKEY" != true ]] && grep -q "REMOTE HOST IDENTIFICATION HAS CHANGED" "$err_file" 2>/dev/null; then
+            echo "[!] Machine C host key changed for [127.0.0.1]:${C_PORT}. Re-run with --trust-new-c-host." >&2
+            rm -f "$err_file"
+            trap - INT TERM
+            return 2
+        fi
+
+        local now elapsed
+        now="$(date +%s)"
+        elapsed=$(( now - start_ts ))
+        if [[ "$WAIT_TIMEOUT" -gt 0 ]] && [[ "$elapsed" -ge "$WAIT_TIMEOUT" ]]; then
+            echo "[!] Timed out after ${elapsed}s waiting for Machine C (${C_USER}@127.0.0.1:${C_PORT} via ${B_HOST})." >&2
+            rm -f "$err_file"
+            trap - INT TERM
+            return 124
+        fi
+
+        if [[ "$QUIET" != true ]] && [[ $(( now - last_heartbeat )) -ge 60 ]]; then
+            echo "[*] Still waiting for Machine C... (${elapsed}s elapsed)" >&2
+            last_heartbeat="$now"
+        fi
+
+        local sleep_s="$WAIT_INTERVAL"
+        if [[ "$WAIT_TIMEOUT" -gt 0 ]]; then
+            local remaining=$(( WAIT_TIMEOUT - elapsed ))
+            if [[ "$remaining" -lt "$sleep_s" ]]; then
+                sleep_s="$remaining"
+            fi
+        fi
+        if [[ "$sleep_s" -gt 0 ]]; then
+            sleep "$sleep_s" || { rm -f "$err_file"; trap - INT TERM; return 130; }
+        fi
+    done
+}
+
+cmd_wait() {
+    validate_connect_prereqs
+    wait_for_machine_c true
+}
+
+cmd_exec() {
+    validate_connect_prereqs
+
+    if [[ -n "$EXEC_CMD" ]] && [[ "${#EXTRA_SSH_ARGS[@]}" -gt 0 ]]; then
+        echo "[!] Pass either '-c <cmd>' or '-- <cmd...>', not both." >&2
+        exit 1
+    fi
+
+    local remote_cmd=()
+    if [[ -n "$EXEC_CMD" ]]; then
+        remote_cmd=("$EXEC_CMD")
+    elif [[ "${#EXTRA_SSH_ARGS[@]}" -gt 0 ]]; then
+        remote_cmd=("${EXTRA_SSH_ARGS[@]}")
+    else
+        echo "[!] 'exec' requires a remote command. Pass '-- <cmd...>' or '-c \"<cmd>\"'." >&2
+        exit 1
+    fi
+
+    if [[ "$WAIT_BEFORE_EXEC" == true ]]; then
+        wait_for_machine_c false || return $?
+    elif [[ "$RESET_HOSTKEY" == true ]]; then
+        clear_c_hostkey quiet
+    fi
+
+    local proxy_cmd
+    proxy_cmd="$(build_proxy_cmd batch 10)"
+
+    local ssh_cmd=(ssh -T)
+    if [[ "$NO_STDIN" == true ]]; then
+        ssh_cmd+=(-n)
+    fi
+    ssh_cmd+=(
+        -i "$KEY_C"
+        -o IdentitiesOnly=yes
+        -o BatchMode=yes
+        -o LogLevel=ERROR
+        -o ServerAliveInterval=10
+        -o ServerAliveCountMax=3
+        -o TCPKeepAlive=yes
+        -o ConnectTimeout=10
+        -o StrictHostKeyChecking=accept-new
+        -o UserKnownHostsFile="$C_KNOWN_HOSTS"
+        -o ProxyCommand="$proxy_cmd"
+        -p "$C_PORT"
+        "${C_USER}@127.0.0.1"
+    )
+
+    exec "${ssh_cmd[@]}" "${remote_cmd[@]}"
+}
+
+cmd_connect() {
+    validate_connect_prereqs
     if [[ "$RESET_HOSTKEY" == true ]]; then
         clear_c_hostkey
     fi
 
     local proxy_cmd
-    proxy_cmd="ssh -i '${KEY_B}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='${B_KNOWN_HOSTS}' -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes -o ConnectTimeout=10 -p '${B_PORT}' -W %h:%p '${B_USER}@${B_HOST}'"
+    proxy_cmd="$(build_proxy_cmd interactive 10)"
 
     echo "[*] Connecting: Machine A -> ${B_USER}@${B_HOST}:${B_PORT} -> ${C_USER}@127.0.0.1:${C_PORT}"
     echo "[i] If Machine C restarted and its host key changed, re-run with --trust-new-c-host"
@@ -283,6 +482,12 @@ while [[ "$#" -gt 0 ]]; do
         --tmux-session) USE_TMUX=true; TMUX_SESSION="$2"; shift ;;
         --reconnect|--resilient) AUTO_RECONNECT=true ;;
         --trust-new-c-host|--reset-hostkey) RESET_HOSTKEY=true ;;
+        -c|--cmd) EXEC_CMD="$2"; shift ;;
+        --wait) WAIT_BEFORE_EXEC=true ;;
+        --interval) WAIT_INTERVAL="$2"; shift ;;
+        --timeout) WAIT_TIMEOUT="$2"; shift ;;
+        -n|--no-stdin) NO_STDIN=true ;;
+        -q|--quiet) QUIET=true ;;
         --force) FORCE=true ;;
         -h|--help) print_help; exit 0 ;;
         --) shift; EXTRA_SSH_ARGS=("$@"); break ;;
@@ -295,6 +500,8 @@ case "$COMMAND" in
     init) cmd_init ;;
     show-keys) print_public_keys ;;
     connect) cmd_connect ;;
+    wait) cmd_wait ;;
+    exec|run) cmd_exec ;;
     config) cmd_config ;;
     reset-hostkey) clear_c_hostkey ;;
     *) echo "[!] Unknown command: $COMMAND" >&2; print_help >&2; exit 1 ;;

@@ -134,6 +134,41 @@ Run your other notebook cells if needed, then run `blocker.sh` in the final cell
 
 ---
 
+### Unattended / Long Kaggle Queue Workflow (Pre-Generated Key + Agent Commands)
+
+When Kaggle's GPU/TPU queue takes a long time and you want the notebook to auto-connect as soon as the session starts (without having to copy Machine C's public key later):
+
+1. **On Machine B (GCE VM)** — generate a Machine C keypair, silently authorize its public key, and print the private key (never saved on Machine B):
+   ```bash
+   sudo bash machine_b.sh gen-agent-key --port 2222 --name kaggle-1
+   # Or print only single-line base64 / raw PEM for scripts:
+   sudo bash machine_b.sh gen-agent-key --port 2222 --name kaggle-1 --base64
+   ```
+
+2. **On Machine C (Kaggle `.ipynb` Cell 2)** — pass the pre-generated private key via `--private-key` (accepts single-line base64, raw PEM string, or file path; also supports `--private-key-file` or `KAGGLE_SSH_PRIVATE_KEY`) and add `--block` if the whole notebook is unattended:
+   ```python
+   !bash kaggle-workaround-ssh/machine_c.sh \
+       --b-host <YOUR_GCP_VM_IP> \
+       --remote-port 2222 \
+       --authorized-key "<PASTE_MACHINE_A_KEY_2_HERE>" \
+       --private-key "<PASTE_BASE64_OR_PEM_FROM_MACHINE_B>" \
+       --block
+   ```
+
+3. **On Machine A (Human or AI Agent)** — wait for Machine C to come online, or run immediate non-interactive commands (clean stdout, exit code preserved, no banners):
+   ```bash
+   # Wait until Machine C is reachable (echoes MACHINE_C_READY ... and exits 0)
+   bash machine_a.sh wait --b-host <YOUR_GCP_VM_IP> --b-port 22 --b-user sshrelay --c-port 2222 --c-user root --trust-new-c-host
+
+   # Run an immediate command (agent-friendly)
+   bash machine_a.sh exec --b-host <YOUR_GCP_VM_IP> --b-port 22 --b-user sshrelay --c-port 2222 --c-user root --trust-new-c-host -- "nvidia-smi"
+
+   # Or wait for the queue and run a command immediately once connected
+   bash machine_a.sh exec --b-host <YOUR_GCP_VM_IP> --b-port 22 --b-user sshrelay --c-port 2222 --c-user root --trust-new-c-host --wait -c "hostname && nvidia-smi"
+   ```
+
+---
+
 ### Step 4 — Machine A: Connect to Machine C via Machine B
 
 Recommended (survives Wi-Fi drops, IP changes, and laptop sleep automatically):
@@ -193,9 +228,9 @@ sudo bash machine_b.sh status
 
 | Script | Key Commands / Flags |
 |---|---|
-| `machine_a.sh` | `init`, `show-keys`, `connect --b-host <IP> [--c-port 2222] [--tmux] [--reconnect] [--trust-new-c-host]`, `config --alias <name> --b-host <IP>`, `reset-hostkey` |
-| `machine_b.sh` | `setup`, `add-client`, `add-agent --port <P> --key "<PUB>"`, `remove-agent --port <P>`, `list-keys`, `status`, `uninstall [--purge-user]` |
-| `machine_c.sh` | `--install-only`, `--b-host <IP> [--remote-port 2222] --authorized-key "<PUB>" [--block]`, `--add-key "<PUB>"`, `--status`, `--stop` |
+| `machine_a.sh` | `init`, `show-keys`, `connect --b-host <IP> [--c-port 2222] [--tmux] [--reconnect] [--trust-new-c-host]`, `wait --b-host <IP> [--interval 5] [--timeout 0] [--trust-new-c-host]`, `exec --b-host <IP> [--wait] [--no-stdin] [--quiet] [-c "<CMD>" \| -- <CMD...>]`, `config --alias <name> --b-host <IP>`, `reset-hostkey` |
+| `machine_b.sh` | `setup`, `add-client`, `add-agent --port <P> --key "<PUB>"`, `gen-agent-key --port <P> [--name <L>] [--base64 \| --raw]`, `remove-agent --port <P>`, `list-keys`, `status`, `uninstall [--purge-user]` |
+| `machine_c.sh` | `--install-only`, `--b-host <IP> [--remote-port 2222] --authorized-key "<PUB>" [--private-key "<B64\|PEM\|PATH>"] [--private-key-file <PATH>] [--block]`, `--add-key "<PUB>"`, `--status`, `--stop` |
 | `blocker.sh` | *(default: block cell)*, `--stop` / `--unblock`, `--status`, `--quiet` |
 
 ---
